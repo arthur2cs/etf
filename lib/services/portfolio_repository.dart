@@ -1,11 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/etf.dart';
 import '../models/inflation_rate.dart';
 import '../models/investment_transaction.dart';
+import 'acwi_weights_service.dart';
+import 'api_failure.dart';
 import 'allocation_calculator.dart';
 import 'local_cache_service.dart';
 import 'sheets_service.dart';
+import 'target_allocation.dart';
 import 'yahoo_finance_service.dart';
 
 /// Central app state: holds the ETF config, transaction history, inflation
@@ -16,20 +21,51 @@ class PortfolioRepository extends ChangeNotifier {
   final SheetsService _sheetsService;
   final YahooFinanceService _priceService;
   final LocalCacheService _cache;
+  final AcwiWeightsService _acwiService;
 
   PortfolioRepository({
     SheetsService? sheetsService,
     YahooFinanceService? priceService,
     LocalCacheService? cacheService,
-  })  : _sheetsService = sheetsService ?? SheetsService(),
-        _priceService = priceService ?? YahooFinanceService(),
-        _cache = cacheService ?? LocalCacheService();
+    AcwiWeightsService? acwiService,
+  }) : _sheetsService = sheetsService ?? SheetsService(),
+       _priceService = priceService ?? YahooFinanceService(),
+       _cache = cacheService ?? LocalCacheService(),
+       _acwiService = acwiService ?? AcwiWeightsService();
 
   List<Etf> etfs = [];
   List<InvestmentTransaction> transactions = [];
   List<InflationRate> inflationRates = [];
   Map<String, double> pricesByIsin = {};
   DateTime? pricesFetchedAt;
+
+  /// 6-month performance per ISIN, in %, from the last successful fetch.
+  Map<String, double> perf6mByIsin = {};
+
+  /// This month's "mi-chemin + tendance" target, recomputed on every launch
+  /// / refresh (and whenever the ETF list changes) and written back to the
+  /// `config` tab of the Google Sheet. The monthly plan always uses the
+  /// latest one, i.e. the allocation as of the moment of investing.
+  TargetAllocation? _targetAllocation;
+  TargetAllocation get targetAllocation =>
+      _targetAllocation ??= _computeTargets();
+
+  /// MSCI ACWI region weights, fetched on every launch / refresh together
+  /// with the prices (see [refreshPrices]). Null until the first successful
+  /// fetch on this phone.
+  AcwiWeights? acwiWeights;
+
+  /// Region weight used for [etf]: the fetched one for the 3 standard
+  /// regions (falling back to the last value written to the sheet if never
+  /// fetched on this phone), the hand-entered one otherwise.
+  double acwiWeightFor(Etf etf) =>
+      acwiWeights?.forRegion(etf.region) ?? etf.acwiWeightPct;
+
+  TargetAllocation _computeTargets() => computeTargetAllocation(
+    etfs: etfs,
+    acwiWeightPctByIsin: {for (final e in etfs) e.isin: acwiWeightFor(e)},
+    perf6mPctByIsin: perf6mByIsin,
+  );
 
   double monthlyBudget = 200;
   double minOrderAmount = 200;
@@ -41,14 +77,49 @@ class PortfolioRepository extends ChangeNotifier {
 
   bool isSignedIn = false;
   bool isSyncing = false;
-  String? lastError;
 
-  Future<void> init() async {
+  /// Network/API failures, batched per user-visible operation (launch,
+  /// refresh, saving a transaction…) so that e.g. airplane mode yields a
+  /// single banner listing every value concerned rather than five in a row.
+  Stream<List<ApiFailure>> get failures => _failures.stream;
+  final _failures = StreamController<List<ApiFailure>>.broadcast();
+  final _pendingFailures = <ApiFailure>[];
+  int _batchDepth = 0;
+
+  void _report(String value, Object error, FailureKind kind) {
+    _pendingFailures.add(ApiFailure.from(value, error, kind));
+    if (_batchDepth == 0) _flushFailures();
+  }
+
+  void _flushFailures() {
+    if (_pendingFailures.isEmpty) return;
+    _failures.add(List.of(_pendingFailures));
+    _pendingFailures.clear();
+  }
+
+  /// Runs [operation], holding back failures until it's done (nested calls
+  /// join the outermost batch).
+  Future<T> _batch<T>(Future<T> Function() operation) async {
+    _batchDepth++;
+    try {
+      return await operation();
+    } finally {
+      _batchDepth--;
+      if (_batchDepth == 0) _flushFailures();
+    }
+  }
+
+  Future<void> init() => _batch(_init);
+
+  Future<void> _init() async {
     etfs = await _cache.loadEtfs();
     transactions = await _cache.loadTransactions();
     inflationRates = await _cache.loadInflationRates();
     pricesByIsin = await _cache.loadPrices();
     pricesFetchedAt = await _cache.pricesFetchedAt();
+    perf6mByIsin = await _cache.loadPerf6m();
+    _targetAllocation = await _cache.loadTargetAllocation();
+    acwiWeights = await _cache.loadAcwiWeights();
     monthlyBudget = await _cache.monthlyBudget();
     minOrderAmount = await _cache.minOrderAmount();
     commissionRatePct = await _cache.commissionRatePct();
@@ -62,114 +133,278 @@ class PortfolioRepository extends ChangeNotifier {
     try {
       final account = await _sheetsService.signInSilently();
       isSignedIn = account != null;
-    } catch (_) {
+    } catch (e) {
       // No cached Google session (or Google Play services unavailable) —
-      // the user can still sign in manually from the home screen.
+      // the user can still sign in manually from the home screen. Only
+      // worth a banner when it's the network that's missing.
       isSignedIn = false;
+      if (describeError(e) == 'pas de connexion') {
+        _report('Connexion Google', e, FailureKind.readKeptLastValue);
+      }
     }
     notifyListeners();
     if (isSignedIn) {
       await syncFromSheets();
     }
-    // Price fetching doesn't depend on Google Sheets, so it runs regardless
+    // Market data fetching doesn't depend on Google Sheets, so it runs regardless
     // of sign-in state.
     await refreshPrices();
   }
 
-  Future<void> signIn() async {
-    await _sheetsService.signIn();
+  Future<void> signIn() => _batch(() async {
+    try {
+      await _sheetsService.signIn();
+    } catch (e) {
+      _report('Connexion Google', e, FailureKind.notSaved);
+      return;
+    }
     isSignedIn = true;
     notifyListeners();
     await syncFromSheets();
     await refreshPrices();
-  }
+  });
+
+  /// Pull-to-refresh: everything, as a single batch of failures.
+  Future<void> refreshAll() => _batch(() async {
+    if (isSignedIn) await syncFromSheets();
+    await refreshPrices();
+  });
 
   Future<void> syncFromSheets() async {
     isSyncing = true;
-    lastError = null;
     notifyListeners();
     try {
       final configRows = await _sheetsService.readConfigRows();
       etfs = configRows.where((r) => r.isNotEmpty).map(Etf.fromRow).toList();
       await _cache.saveEtfs(etfs);
+      await _recomputeTargets(writeToSheet: false);
 
       final txRows = await _sheetsService.readTransactionRows();
-      transactions = txRows.where((r) => r.isNotEmpty).map(InvestmentTransaction.fromRow).toList();
+      transactions = txRows
+          .where((r) => r.isNotEmpty)
+          .map(InvestmentTransaction.fromRow)
+          .toList();
       await _cache.saveTransactions(transactions);
 
       final inflationRows = await _sheetsService.readInflationRows();
-      inflationRates = inflationRows.where((r) => r.isNotEmpty).map(InflationRate.fromRow).toList();
+      inflationRates = inflationRows
+          .where((r) => r.isNotEmpty)
+          .map(InflationRate.fromRow)
+          .toList();
       await _cache.saveInflationRates(inflationRates);
     } catch (e) {
-      lastError = 'Synchronisation Google Sheets impossible : $e';
+      _report(
+        'Lecture du Google Sheet (ETF, transactions, inflation)',
+        e,
+        FailureKind.readKeptLastValue,
+      );
     } finally {
       isSyncing = false;
       notifyListeners();
     }
   }
 
-  Future<void> refreshPrices() async {
+  /// Single refresh path, run on every launch, pull-to-refresh and ETF
+  /// change: fetches prices, 6-month performances and MSCI ACWI weights,
+  /// then recomputes the month's target once and writes it to the sheet
+  /// once. Any piece that fails keeps its last known value.
+  Future<void> refreshPrices() => _batch(_refreshPrices);
+
+  Future<void> _refreshPrices() async {
     if (etfs.isEmpty) return;
-    lastError = null;
     try {
-      final prices = await _priceService.fetchLatestPrices(etfs.map((e) => e.isin).toList());
-      pricesByIsin.addAll(prices);
-      pricesFetchedAt = DateTime.now();
+      final weightsFuture = _fetchAcwiWeights();
+      final result = await _priceService.fetchQuotes(
+        etfs.map((e) => e.isin).toList(),
+      );
+      await weightsFuture;
+      for (final entry in result.errors.entries) {
+        final name = etfs.firstWhere((e) => e.isin == entry.key).name;
+        _report(
+          'Cours et perf. 6 mois de $name',
+          entry.value,
+          FailureKind.readKeptLastValue,
+        );
+      }
+      final quotes = result.quotes;
+      for (final entry in quotes.entries) {
+        pricesByIsin[entry.key] = entry.value.price;
+        final perf = entry.value.perf6mPct;
+        if (perf != null) perf6mByIsin[entry.key] = perf;
+      }
+      if (quotes.isNotEmpty) pricesFetchedAt = DateTime.now();
       await _cache.savePrices(pricesByIsin);
+      await _cache.savePerf6m(perf6mByIsin);
+      await _recomputeTargets(writeToSheet: true);
     } catch (e) {
-      lastError = 'Récupération des prix impossible : $e';
+      _report('Cours des ETF', e, FailureKind.readKeptLastValue);
     } finally {
       notifyListeners();
     }
   }
 
-  Future<void> addOrUpdateEtf(Etf etf) async {
-    final index = etfs.indexWhere((e) => e.isin == etf.isin);
-    if (index >= 0) {
-      etfs[index] = etf;
-    } else {
-      etfs.add(etf);
+  /// Recomputes this month's target from the ACWI weights and the latest
+  /// 6-month performances, caches it, and (optionally) writes it to the
+  /// `config` tab so the sheet always shows the allocation in effect.
+  Future<void> _recomputeTargets({required bool writeToSheet}) async {
+    _targetAllocation = _computeTargets();
+    await _cache.saveTargetAllocation(_targetAllocation!);
+    notifyListeners();
+    if (writeToSheet && isSignedIn) {
+      try {
+        await _sheetsService.overwriteConfigRows(_configRows());
+      } catch (e) {
+        _report(
+          'Répartition du mois dans le Google Sheet',
+          e,
+          FailureKind.background,
+        );
+      }
     }
-    await _persistEtfs();
+  }
+
+  List<List<Object?>> _configRows([
+    List<Etf>? forEtfs,
+    TargetAllocation? forTarget,
+  ]) {
+    final etfs = forEtfs ?? this.etfs;
+    final target = forTarget ?? targetAllocation;
+    final at = target.computedAt;
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp =
+        '${at.year}-${two(at.month)}-${two(at.day)} ${two(at.hour)}:${two(at.minute)}';
+    double r2(double v) => (v * 100).round() / 100;
+    return [
+      for (final e in etfs)
+        () {
+          final t = target.byIsin[e.isin];
+          return <Object?>[
+            e.isin,
+            e.name,
+            e.category,
+            e.region.code,
+            r2(t?.acwiWeightPct ?? e.acwiWeightPct),
+            r2(t?.basePct ?? 0),
+            t?.perf6mPct == null ? '' : r2(t!.perf6mPct!),
+            t?.tiltPct ?? 0,
+            r2(t?.monthPct ?? 0),
+            stamp,
+          ];
+        }(),
+    ];
+  }
+
+  Future<void> _fetchAcwiWeights() async {
+    if (!etfs.any((e) => e.region != AcwiRegion.manual)) return;
+    try {
+      acwiWeights = await _acwiService.fetch();
+      await _cache.saveAcwiWeights(acwiWeights!);
+    } catch (e) {
+      _report('Poids MSCI ACWI', e, FailureKind.readKeptLastValue);
+    }
+  }
+
+  Future<void> addOrUpdateEtf(Etf etf) => _batch(() => _addOrUpdateEtf(etf));
+
+  Future<void> _addOrUpdateEtf(Etf etf) async {
+    final updated = List.of(etfs);
+    final index = updated.indexWhere((e) => e.isin == etf.isin);
+    if (index >= 0) {
+      updated[index] = etf;
+    } else {
+      updated.add(etf);
+    }
+    if (!await _saveEtfs(updated, 'ETF ${etf.name}')) return;
     await refreshPrices();
   }
 
-  Future<void> removeEtf(String isin) async {
-    etfs.removeWhere((e) => e.isin == isin);
-    await _persistEtfs();
+  Future<void> removeEtf(String isin) => _batch(() => _removeEtf(isin));
+
+  Future<void> _removeEtf(String isin) async {
+    final removed = etfs.firstWhere((e) => e.isin == isin);
+    final updated = etfs.where((e) => e.isin != isin).toList();
+    await _saveEtfs(updated, 'Suppression de ${removed.name}');
   }
 
-  Future<void> _persistEtfs() async {
-    await _cache.saveEtfs(etfs);
-    notifyListeners();
+  /// Writes the new ETF list to the Sheet first, and only applies it on
+  /// the phone once Google has confirmed — otherwise the next sync would
+  /// silently bring back the Sheet's old version. Returns false (and
+  /// reports it) if Google didn't confirm.
+  Future<bool> _saveEtfs(List<Etf> updated, String label) async {
+    final target = computeTargetAllocation(
+      etfs: updated,
+      acwiWeightPctByIsin: {for (final e in updated) e.isin: acwiWeightFor(e)},
+      perf6mPctByIsin: perf6mByIsin,
+    );
     if (isSignedIn) {
-      await _sheetsService.overwriteConfigRows(etfs.map((e) => e.toRow()).toList());
+      try {
+        await _sheetsService.overwriteConfigRows(_configRows(updated, target));
+      } catch (e) {
+        _report(label, e, FailureKind.notSaved);
+        return false;
+      }
     }
+    etfs = updated;
+    await _cache.saveEtfs(etfs);
+    await _recomputeTargets(writeToSheet: false);
+    return true;
   }
 
+  /// Sheet first, phone second (see [_saveEtfs]).
   Future<void> upsertInflationRate(InflationRate rate) async {
-    final index = inflationRates.indexWhere((r) => r.year == rate.year);
+    final updated = List.of(inflationRates);
+    final index = updated.indexWhere((r) => r.year == rate.year);
     if (index >= 0) {
-      inflationRates[index] = rate;
+      updated[index] = rate;
     } else {
-      inflationRates.add(rate);
+      updated.add(rate);
     }
-    inflationRates.sort((a, b) => a.year.compareTo(b.year));
+    updated.sort((a, b) => a.year.compareTo(b.year));
+    if (isSignedIn) {
+      try {
+        await _sheetsService.overwriteInflationRows(
+          updated.map((r) => r.toRow()).toList(),
+        );
+      } catch (e) {
+        _report('Taux d\'inflation ${rate.year}', e, FailureKind.notSaved);
+        return;
+      }
+    }
+    inflationRates = updated;
     await _cache.saveInflationRates(inflationRates);
     notifyListeners();
-    if (isSignedIn) {
-      await _sheetsService.overwriteInflationRows(inflationRates.map((r) => r.toRow()).toList());
-    }
   }
 
-  Future<void> addTransaction(InvestmentTransaction transaction) async {
-    transactions.add(transaction);
+  /// Saves the month's purchases: all rows are appended to the Sheet in a
+  /// single request, and only once Google has confirmed are they recorded
+  /// on the phone (and the month marked done). On failure nothing is
+  /// recorded anywhere and the failure is returned — not broadcast — so the
+  /// confirmation sheet, still open, can show it and let the user retry
+  /// without retyping anything.
+  Future<ApiFailure?> addTransactions(List<InvestmentTransaction> list) async {
+    if (list.isEmpty) return null;
+    if (isSignedIn) {
+      try {
+        await _sheetsService.appendTransactionRows(
+          list.map((t) => t.toRow()).toList(),
+        );
+      } catch (e) {
+        final label = list.length > 1 ? 'Transactions' : 'Transaction';
+        return ApiFailure.from(
+          '$label du ${_ddmm(list.first.date)}',
+          e,
+          FailureKind.notSaved,
+        );
+      }
+    }
+    transactions.addAll(list);
     await _cache.saveTransactions(transactions);
     notifyListeners();
-    if (isSignedIn) {
-      await _sheetsService.appendTransactionRow(transaction.toRow());
-    }
+    return null;
   }
+
+  static String _ddmm(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
   Future<void> setMonthlyBudget(double value) async {
     monthlyBudget = value;
@@ -215,18 +450,33 @@ class PortfolioRepository extends ChangeNotifier {
     notifyListeners();
   }
 
-  double investedIn(String isin) =>
-      transactions.where((t) => t.isin == isin).fold(0, (sum, t) => sum + t.amountEur);
+  double investedIn(String isin) => transactions
+      .where((t) => t.isin == isin)
+      .fold(0, (sum, t) => sum + t.amountEur);
 
-  double get totalInvested => transactions.fold(0, (sum, t) => sum + t.amountEur);
+  double get totalInvested =>
+      transactions.fold(0, (sum, t) => sum + t.amountEur);
+
+  double sharesIn(String isin) => transactions
+      .where((t) => t.isin == isin)
+      .fold(0, (sum, t) => sum + t.shares);
 
   List<EtfHolding> get holdings => etfs
-      .map((etf) => EtfHolding(
-            etf: etf,
-            investedEur: investedIn(etf.isin),
-            currentPrice: pricesByIsin[etf.isin],
-          ))
+      .map(
+        (etf) => EtfHolding(
+          etf: etf,
+          sharesHeld: sharesIn(etf.isin),
+          investedEur: investedIn(etf.isin),
+          currentPrice: pricesByIsin[etf.isin],
+          targetPct: targetAllocation.monthPctFor(etf.isin),
+        ),
+      )
       .toList();
+
+  /// Market value of the whole portfolio at the latest known prices. Lines
+  /// without a known price count at cost, as a fallback.
+  double get totalMarketValue =>
+      holdings.fold(0, (sum, h) => sum + (h.marketValue ?? h.investedEur));
 
   /// Clamps [reminderDay] into a real day of the given month, same rule
   /// [NotificationService.nextOccurrence] uses — so a period boundary here
@@ -296,7 +546,10 @@ class PortfolioRepository extends ChangeNotifier {
   /// since [currentPeriodStart] — can go negative if more was spent than
   /// planned.
   double get budgetLeftThisMonth {
-    final spent = transactionsInCurrentPeriod.fold<double>(0, (sum, t) => sum + t.amountEur);
+    final spent = transactionsInCurrentPeriod.fold<double>(
+      0,
+      (sum, t) => sum + t.amountEur,
+    );
     return monthlyBudget - spent;
   }
 

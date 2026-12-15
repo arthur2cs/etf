@@ -50,18 +50,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildBody(BuildContext context) {
     final repo = widget.repository;
-    final totalPct = repo.etfs.fold<double>(0, (s, e) => s + e.targetPct);
+    final target = repo.targetAllocation;
+    final missingWeight = repo.etfs
+        .where((e) => repo.acwiWeightFor(e) <= 0)
+        .toList();
+    String pct(double v) => '${v.toStringAsFixed(1).replaceAll('.', ',')} %';
 
     return ListView(
       padding: EdgeInsets.fromLTRB(16, 16, 16, bottomSafePadding(context)),
       children: [
         Text('ETF suivis', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        if ((totalPct - 100).abs() > 0.01 && repo.etfs.isNotEmpty)
+        if (missingWeight.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              'La somme des % cible fait ${totalPct.toStringAsFixed(1)}% (doit faire 100%).',
+              'Poids MSCI ACWI inconnu pour ${missingWeight.map((e) => e.name).join(', ')} : '
+              'exclu de la répartition (réessaie plus tard, ou saisis-le si sa région est « Autre »).',
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
           ),
@@ -71,11 +76,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Card(
               child: ListTile(
                 title: Text(etf.name.isEmpty ? etf.isin : etf.name),
-                subtitle: Text('${etf.isin} · ${etf.category}'),
+                subtitle: Text(
+                  '${etf.isin} · ${etf.region.label}\n'
+                  'Cible ${pct(target.monthPctFor(etf.isin))}',
+                ),
+                isThreeLine: true,
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text('${etf.targetPct.toStringAsFixed(0)}%'),
                     IconButton(
                       icon: const Icon(Icons.edit),
                       onPressed: () => _openEtfDialog(context, existing: etf),
@@ -208,52 +216,74 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final categoryController = TextEditingController(
       text: existing?.category ?? '',
     );
-    final targetController = TextEditingController(
-      text: existing != null ? existing.targetPct.toStringAsFixed(0) : '0',
+    final weightController = TextEditingController(
+      text: existing != null && existing.region == AcwiRegion.manual
+          ? existing.acwiWeightPct.toString()
+          : '',
     );
+    var region = existing?.region ?? AcwiRegion.us;
 
     final result = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(existing == null ? 'Ajouter un ETF' : 'Modifier un ETF'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: isinController,
-              enabled: existing == null,
-              decoration: const InputDecoration(labelText: 'ISIN'),
-              textCapitalization: TextCapitalization.characters,
-            ),
-            TextField(
-              controller: nameController,
-              decoration: const InputDecoration(labelText: 'Nom (libre)'),
-            ),
-            TextField(
-              controller: categoryController,
-              decoration: const InputDecoration(
-                labelText: 'Catégorie (ex. Europe, US, Émergents)',
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(existing == null ? 'Ajouter un ETF' : 'Modifier un ETF'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: isinController,
+                enabled: existing == null,
+                decoration: const InputDecoration(labelText: 'ISIN'),
+                textCapitalization: TextCapitalization.characters,
               ),
-            ),
-            TextField(
-              controller: targetController,
-              decoration: const InputDecoration(labelText: '% cible'),
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(labelText: 'Nom (libre)'),
               ),
+              TextField(
+                controller: categoryController,
+                decoration: const InputDecoration(
+                  labelText: 'Catégorie (ex. Europe, US, Émergents)',
+                ),
+              ),
+              DropdownButtonFormField<AcwiRegion>(
+                initialValue: region,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Région MSCI ACWI',
+                ),
+                items: [
+                  for (final r in AcwiRegion.values)
+                    DropdownMenuItem(value: r, child: Text(r.label)),
+                ],
+                onChanged: (r) {
+                  if (r != null) setDialogState(() => region = r);
+                },
+              ),
+              if (region == AcwiRegion.manual)
+                TextField(
+                  controller: weightController,
+                  decoration: const InputDecoration(
+                    labelText: 'Poids de la région dans le MSCI ACWI (%)',
+                  ),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Annuler'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Enregistrer'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Enregistrer'),
-          ),
-        ],
       ),
     );
 
@@ -266,8 +296,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ? isin
             : nameController.text.trim(),
         category: categoryController.text.trim(),
-        targetPct:
-            double.tryParse(targetController.text.replaceAll(',', '.')) ?? 0,
+        region: region,
+        acwiWeightPct: region == AcwiRegion.manual
+            ? double.tryParse(weightController.text.replaceAll(',', '.')) ?? 0
+            : existing?.acwiWeightPct ?? 0,
       );
       await repo.addOrUpdateEtf(etf);
     }

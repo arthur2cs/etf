@@ -45,6 +45,8 @@ dependencies:
   googleapis: ^15.0.0
   googleapis_auth: ^2.0.0
   flutter_timezone: ^5.1.0
+  archive: ^4.7.1
+  xml: ^7.1.0
 
 dev_dependencies:
   flutter_test:

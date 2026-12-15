@@ -26,7 +26,18 @@ const _transactionsHeader = [
   'nb_actions',
   'commission_eur',
 ];
-const _configHeader = ['isin', 'nom', 'categorie', 'pct_cible'];
+const _configHeader = [
+  'isin',
+  'nom',
+  'categorie',
+  'region',
+  'poids_acwi_pct',
+  'cible_base_pct',
+  'perf_6m_pct',
+  'tendance_pts',
+  'cible_mois_pct',
+  'maj_le',
+];
 const _inflationHeader = ['annee', 'taux_pct'];
 
 /// Reads/writes the app's data in a Google Sheet owned by the signed-in
@@ -34,10 +45,7 @@ const _inflationHeader = ['annee', 'taux_pct'];
 /// a new phone and signing in again picks up right where it left off.
 class SheetsService {
   final GoogleSignIn _googleSignIn = GoogleSignIn(
-    scopes: [
-      sheets.SheetsApi.spreadsheetsScope,
-      drive.DriveApi.driveFileScope,
-    ],
+    scopes: [sheets.SheetsApi.spreadsheetsScope, drive.DriveApi.driveFileScope],
   );
 
   sheets.SheetsApi? _sheetsApi;
@@ -49,8 +57,7 @@ class SheetsService {
     if (account == null) {
       throw SheetsAuthException('Connexion Google annulée.');
     }
-    final authHeaders = await account.authHeaders;
-    final client = GoogleAuthClient(authHeaders);
+    final client = GoogleAuthClient(account);
     _sheetsApi = sheets.SheetsApi(client);
     _driveApi = drive.DriveApi(client);
     return account;
@@ -59,8 +66,7 @@ class SheetsService {
   Future<GoogleSignInAccount?> signInSilently() async {
     final account = await _googleSignIn.signInSilently();
     if (account == null) return null;
-    final authHeaders = await account.authHeaders;
-    final client = GoogleAuthClient(authHeaders);
+    final client = GoogleAuthClient(account);
     _sheetsApi = sheets.SheetsApi(client);
     _driveApi = drive.DriveApi(client);
     return account;
@@ -101,9 +107,13 @@ class SheetsService {
       sheets.Spreadsheet(
         properties: sheets.SpreadsheetProperties(title: _spreadsheetTitle),
         sheets: [
-          sheets.Sheet(properties: sheets.SheetProperties(title: _transactionsSheet)),
+          sheets.Sheet(
+            properties: sheets.SheetProperties(title: _transactionsSheet),
+          ),
           sheets.Sheet(properties: sheets.SheetProperties(title: _configSheet)),
-          sheets.Sheet(properties: sheets.SheetProperties(title: _inflationSheet)),
+          sheets.Sheet(
+            properties: sheets.SheetProperties(title: _inflationSheet),
+          ),
         ],
       ),
     );
@@ -138,8 +148,14 @@ class SheetsService {
     return result.values ?? [];
   }
 
-  Future<void> _overwriteRows(String sheetName, List<String> header, List<List<Object?>> rows) async {
+  Future<void> _overwriteRows(
+    String sheetName,
+    List<String> header,
+    List<List<Object?>> rows,
+  ) async {
     final spreadsheetId = await ensureSpreadsheet();
+    // Rewritten every time so an existing sheet picks up new columns.
+    await _writeHeader(sheetName, header);
     await _sheetsApi!.spreadsheets.values.clear(
       sheets.ClearValuesRequest(),
       spreadsheetId,
@@ -154,19 +170,22 @@ class SheetsService {
     );
   }
 
-  Future<void> _appendRow(String sheetName, List<Object?> row) async {
+  Future<void> _appendRows(String sheetName, List<List<Object?>> rows) async {
     final spreadsheetId = await ensureSpreadsheet();
     await _sheetsApi!.spreadsheets.values.append(
-      sheets.ValueRange(values: [row]),
+      sheets.ValueRange(values: rows),
       spreadsheetId,
       '$sheetName!A1',
       valueInputOption: 'USER_ENTERED',
     );
   }
 
-  Future<List<List<Object?>>> readTransactionRows() => _readRows(_transactionsSheet);
+  Future<List<List<Object?>>> readTransactionRows() =>
+      _readRows(_transactionsSheet);
 
-  Future<void> appendTransactionRow(List<Object?> row) => _appendRow(_transactionsSheet, row);
+  /// One request for all rows: either they're all saved, or none is.
+  Future<void> appendTransactionRows(List<List<Object?>> rows) =>
+      _appendRows(_transactionsSheet, rows);
 
   Future<List<List<Object?>>> readConfigRows() => _readRows(_configSheet);
 

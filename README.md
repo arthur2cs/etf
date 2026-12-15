@@ -34,8 +34,9 @@ l'ordre passé chez BoursoBank.
 
 - **ETF suivi** : nom, ticker/identifiant pour aller chercher le prix,
   catégorie (EU / US / Asie / ... — libre), pourcentage cible de répartition.
-- **Répartition cible** : somme des pourcentages cibles de tous les ETF
-  suivis = 100 %. Réglable dans l'appli.
+- **Répartition cible** : calculée par l'appli selon la règle « mi-chemin +
+  tendance » (§3.2), plus réglée à la main. Chaque ETF est rattaché à une
+  région du MSCI ACWI, dont le poids est récupéré automatiquement.
 - **Capital investi** : somme des montants historiquement investis sur
   chaque ETF (= la source de vérité vient des transactions enregistrées,
   pas d'une valorisation de marché — cf. §3.4).
@@ -49,85 +50,68 @@ l'ordre passé chez BoursoBank.
 
 - CRUD sur la liste des ETF suivis : ISIN (→ ticker Yahoo dérivé
   automatiquement), catégorie, % cible.
-- % cible réglable librement par ETF à tout moment. Quand un nouvel ETF est
-  ajouté, son % cible par défaut est **0 %** (pas de redistribution
-  automatique des autres % — c'est à moi de tout réajuster manuellement).
-- Validation que la somme des % cible = 100 % avant de pouvoir lancer un
-  calcul mensuel (avertissement si ce n'est pas le cas, sans bloquer la
-  consultation de l'écran).
+- Pour chaque ETF : **sa région MSCI ACWI** (États-Unis, Europe développée,
+  émergents, ou « Autre » avec un poids saisi à la main). Le poids de chaque
+  région est récupéré automatiquement (§3.2). Un ETF sans poids est exclu
+  de la répartition.
 - Réglage du montant mensuel cible d'investissement (ex. 200 €).
 - Réglage du montant minimum par ordre BoursoBank (ex. 200 €), un seul
   réglage global pour tous les ETF.
 - Réglage de la date/fréquence du rappel mensuel.
 
-### 3.2 Calcul du montant à investir (le cœur de l'appli)
+### 3.2 Répartition cible et achat du mois — règle « mi-chemin + tendance »
 
-Chaque mois, l'appli doit déterminer, à partir :
-- du capital déjà investi sur chaque ETF (recalculé depuis l'historique
-  des transactions),
-- de la répartition cible,
-- du montant mensuel visé,
-- du prix actuel de chaque ETF,
-- du montant minimum par ordre BoursoBank,
-- du taux de commission BoursoBank (réglable, §7),
+**Révisé une 3e fois** : la répartition n'est plus un réglage manuel, elle
+suit une règle. L'ancien algorithme (recherche de la meilleure combinaison
+d'ETF, sur le capital investi) a été retiré.
 
-...quel(s) ETF acheter ce mois-ci et pour quel montant exact (multiple entier
-du prix de l'action, ≥ minimum BoursoBank, commission de courtage incluse
-dans le montant à virer).
+**Poids MSCI ACWI (automatique, à chaque ouverture).** Le site MSCI bloque les
+requêtes automatiques (challenge anti-robot), donc l'appli lit le fichier
+quotidien des positions du **SPDR MSCI ACWI UCITS ETF** (State Street,
+réplication physique complète de l'indice, `.xlsx` public), et additionne le
+poids de chaque ligne par pays : États-Unis, Europe développée (pays du MSCI
+Europe), émergents (pays du MSCI EM). Les autres marchés développés (Japon,
+Canada, Australie…) ne comptent dans aucune des trois, comme sur la fiche.
+La règle d'origine fixe la base une fois par an ; l'appli la recalcule
+plutôt à chaque ouverture (et à chaque rafraîchissement), en même temps que
+les cours et les perfs 6 mois : une seule logique de mise à jour, et les
+poids régionaux bougent de toute façon lentement. Si la récupération
+échoue, l'appli garde les derniers poids connus (cache local, sinon la
+colonne `poids_acwi_pct` du Sheet). Vérifié le 15/12/2026 : US 64,3 /
+Europe 14,0 / émergents 11,1.
+Ces poids ne sont pas affichés dans les réglages : on les retrouve, avec
+leur date, à l'étape 1 de la fiche « Règles de calcul » (tête de renard).
 
-**Révisé une 2e fois** (deux bugs trouvés en usage réel avec une cible très
-déséquilibrée — 80/20 — et un gros budget mensuel — 900€) : l'algorithme
-"un seul ETF, tout le budget dessus" surallouait sur un seul ETF ; sa
-correction "greedy, un ordre à la fois recalculé" sous-estimait le montant
-par ordre et fragmentait en plusieurs achats minimums sur le même ETF. La
-version actuelle calcule directement la meilleure répartition d'ensemble :
+**Cible de base.** Les poids MSCI ACWI (des 3 régions suivies) sont
+ramenés à 100 % entre les ETF suivis, puis moyennés avec une répartition
+égale (1/N, soit 33,3 % avec 3 ETF). Fin 2025 : 70,5 / 16,8 / 12,7 →
+**S&P 500 52 %, Europe 25 %, émergents 23 %**.
 
-1. Calcule la répartition **continue** (pas encore en actions) qui, en
-   dépensant tout le budget du mois, retomberait exactement sur la cible —
-   en tenant compte du capital déjà investi :
-   `x_i = %cible_i × (total_actuel + budget) − investi_i`
-   (résolu à partir de `investi_i + x_i = %cible_i × (total_actuel + x_i +
-   les autres)`, généralisation à N ETF de l'ancienne formule à un seul ETF
-   — investir fait grossir le total du portefeuille, donc la cible bouge
-   avec).
-2. Les ETF déjà à/au-dessus de leur cible reçoivent 0 (jamais utile d'en
-   acheter plus) — écartés d'office.
-3. Arrondir `x_i` en actions entières peut tomber sous le minimum d'ordre
-   pour certains ETF. Il n'y a **pas de règle fixe correcte** ("toujours
-   arrondir au minimum" ou "toujours laisser de côté" donnent chacune de
-   meilleurs résultats selon les cas, vérifié à la main sur des exemples
-   concrets) — donc l'appli essaie **toutes les combinaisons** d'ETF à
-   financer ce mois-ci (peu nombreuses vu le peu d'ETF suivis), calcule le
-   résultat réel de chacune après arrondi, et choisit celle qui minimise
-   l'écart total à la cible : somme des écarts en points de % sur tous les
-   ETF (y compris ceux laissés de côté ce mois-ci). Une combinaison n'est
-   même considérée que si son budget total (au moins le minimum d'ordre par
-   ETF inclus) tient dans le budget du mois.
-4. Dans une combinaison à plusieurs ETF, gonfler l'un d'eux au minimum
-   d'ordre ne doit pas laisser les autres inchangés à leur propre montant
-   idéal — sinon le total dépasse largement le budget (bug observé en usage
-   réel : cible 80/20, budget 400€ pile — soit exactement 2× le minimum
-   d'ordre, sans marge — a recommandé 472€, 18% au-dessus du budget). Les
-   ETF non gonflés de la combinaison sont donc recalculés sur ce qu'il
-   reste **après** les montants gonflés, en cascade si besoin (si ce
-   recalcul fait à son tour tomber un ETF sous le minimum, il est gonflé
-   à son tour, etc.) — jusqu'à stabilisation, ou jusqu'à ce que la
-   combinaison se révèle intenable dans le budget (elle est alors écartée
-   comme les autres combinaisons infaisables, cf. point 3).
-5. Conséquence assumée : même si le portefeuille est déjà exactement à la
-   cible, le budget du mois est quand même investi (réparti pour minimiser
-   l'écart après coup) — l'appli existe pour investir régulièrement, pas
-   pour sauter des mois.
+**Tendance (chaque mois).** Performance sur 6 mois de chaque ETF (cours du
+jour comparé à la dernière clôture d'il y a 6 mois, via le graphique 1 an de
+Yahoo Finance) : le meilleur gagne **+10 pts** de cible, le moins bon perd
+**−10 pts**, celui du milieu garde sa cible de base. Si la perf d'un ETF est
+inconnue, aucune tendance n'est appliquée (cible de base telle quelle,
+avertissement à l'écran).
+
+**Quand.** La cible du mois est recalculée à chaque ouverture de l'appli (et
+à chaque rafraîchissement / modification des ETF), puis réécrite dans
+l'onglet `config` du Google Sheet (§5). Le plan du mois utilise toujours la
+cible du moment : celle en vigueur au moment de l'investissement.
+
+**Achat.**
+1. Manque de chaque ETF = `cible du mois × (valeur du portefeuille + budget
+   du mois) − valeur actuelle de la ligne`, en **valeur de marché** (actions
+   détenues × cours du jour), plus en capital investi.
+2. On achète **un seul ETF** : celui qui a le plus gros manque, pour environ
+   le budget du mois (ex. 300 €) en actions entières (nombre d'actions le
+   plus proche du budget, jamais sous le minimum d'ordre BoursoBank).
+3. On ne vend jamais : seuls les achats orientent la répartition.
+
+Comme les cibles font 100 %, la somme des manques vaut le budget : il y a
+toujours au moins un ETF à acheter.
 
 Commission estimée par ordre = `brut × taux commission`, arrondi au centime.
-
-Avec un budget proche du minimum d'ordre (ne permettant qu'un seul achat),
-ou pile à la limite pour un achat à deux ETF (sans marge pour l'arrondi),
-le comportement retombe sur un seul ETF ciblé — celui le plus sous-pondéré.
-Avec un budget qui laisse un peu de marge au-delà de ce seuil, ça peut se
-répartir sur 2+ ETF dans le même mois pour se rapprocher plus précisément
-de la cible, plutôt que de compter uniquement sur la rotation entre
-plusieurs mois.
 
 ### 3.3 Récupération des prix des ETF
 
@@ -144,12 +128,37 @@ plusieurs mois.
   l'appli va chercher le prix actuel de chaque ETF suivi.
 - En cas d'échec réseau ou de changement d'API côté Yahoo (API non
   officielle, peut casser sans préavis), utiliser le dernier prix connu en
-  cache avec un avertissement visuel ("prix du JJ/MM/AAAA").
+  cache.
+- **Erreurs d'API, toutes au même endroit** : chaque appel réseau qui échoue
+  (cours Yahoo par ETF, poids MSCI ACWI, connexion Google, lecture du Sheet,
+  écriture de la répartition / d'une transaction / de l'inflation dans le
+  Sheet) est signalé dans un bandeau rouge qui monte du bas de l'écran, une
+  ligne par valeur concernée avec la raison courte ("pas de connexion",
+  "délai dépassé", "Google a répondu 401"…). Les erreurs d'une même
+  opération (lancement, rafraîchissement, validation du mois) sont
+  regroupées en un seul bandeau. Pour les lectures, la dernière valeur
+  connue reste utilisée. Pour les écritures faites par l'utilisateur
+  (transaction, ETF, inflation), le Google Sheet est écrit **d'abord** et le
+  téléphone n'est mis à jour qu'après confirmation de Google : sinon la
+  synchro suivante écraserait la modification locale avec l'ancienne version
+  du Sheet. Le jeton Google est redemandé à chaque requête (il expire au
+  bout d'environ 1 h, et Android garde souvent l'appli en vie bien plus
+  longtemps en arrière-plan). Délai max de 15 s par requête Yahoo, 20 s pour le
+  fichier ACWI.
 
 ### 3.4 Écran principal
 
-- Diagramme camembert de la répartition actuelle du capital investi par ETF
-  (couleur par ETF/catégorie).
+- Diagramme camembert de la répartition actuelle **en valeur de marché**
+  par ETF (couleur par ETF/catégorie), capital investi rappelé en dessous.
+- Taper sur la tête de renard (barre du haut) ouvre par le bas une fiche
+  « Règles de calcul » : les 4 étapes (cible de base, tendance du mois,
+  achat, jamais de vente), chacune avec les chiffres du moment, et les
+  sources. Croix en haut à droite pour fermer.
+- Aucune mention de la cible sur l'accueil : elle n'apparaît que, discrète,
+  sous chaque ETF dans les réglages (« Cible y % », cible du
+  mois, tendance comprise). Le détail du
+  calcul (base, perf 6 mois, ajustement, cible du mois) reste visible dans
+  l'onglet `config` du Google Sheet.
 - Comparaison visuelle avec la répartition cible (ex. anneau extérieur =
   cible, camembert intérieur = actuel — ou simple texte "cible 33% / actuel
   41%").
@@ -161,8 +170,14 @@ plusieurs mois.
   ordres sont proposés le même mois (l'utilisateur les passe tous à la
   suite chez BoursoBank) → ouvre un formulaire pré-rempli avec une section
   par ETF (montant, actions, prix, commission, tous modifiables) et une
-  date commune → enregistre chaque ligne dans Google Sheets et arrête les
-  rappels du mois.
+  date commune → enregistre toutes les lignes dans Google Sheets **en une
+  seule requête** et arrête les rappels du mois. Le formulaire reste ouvert
+  (bouton « Enregistrement dans Google Sheets… ») jusqu'à la confirmation de
+  Google ; ce n'est qu'ensuite que la transaction est enregistrée sur le
+  téléphone et le mois marqué comme fait. En cas d'échec, rien n'est
+  enregistré nulle part, le formulaire reste ouvert avec les valeurs
+  saisies, l'erreur s'affiche dans le même bandeau rouge et le bouton
+  devient « Réessayer ».
 
 ### 3.5 Stockage des données (Google Sheets)
 
@@ -323,15 +338,15 @@ arrondi au centime (vérifié sur 2 transactions réelles : 0,55€ sur 110,78�
 
 ### Google Sheet — onglet `config`
 
-| isin         | nom                                                  | categorie  | pct_cible |
-|--------------|-------------------------------------------------------|------------|-----------|
-| FR0011550193 | BNP Paribas Easy STOXX Europe 600 UCITS ETF           | Europe     | 50        |
-| FR0013412020 | Amundi PEA Emergent (MSCI Emerging) ESG Transition ETF | Émergents  | 50        |
+| isin | nom | categorie | region | poids_acwi_pct | cible_base_pct | perf_6m_pct | tendance_pts | cible_mois_pct | maj_le |
+|------|-----|-----------|--------|----------------|----------------|-------------|--------------|----------------|--------|
+| FR0011550193 | BNP Paribas Easy STOXX Europe 600 | Europe | europe | 13.99 | 24.48 | 3.2 | 0 | 24.48 | 2026-12-15 09:00 |
 
-Répartition cible de départ 50/50 entre les 2 ETF actuels, réglable à tout
-moment dans l'appli. Écran "Ajouter un ETF" = saisie de l'ISIN (le nom vient
-de la source de prix, le ticker Yahoo est dérivé automatiquement, §3.3) ;
-% cible initialisé à 0 %, à ajuster manuellement ensuite.
+`region` ∈ `us | europe | emergents | manuel`. `poids_acwi_pct` = poids
+récupéré (ou saisi pour `manuel`). Les colonnes suivantes sont écrites par
+l'appli à chaque recalcul (§3.2) pour garder trace de la répartition en
+vigueur. Un ancien Sheet avec un nombre en 4e colonne (`pct_cible`) reste
+lisible : la région est alors devinée depuis la catégorie.
 
 ### Google Sheet — onglet `inflation`
 
@@ -358,17 +373,13 @@ cours, saisie/modifiable dans l'appli. Pour l'année en cours, le calcul
 
 ## 7. Décisions prises
 
-- **Répartition du budget mensuel** : recherche de la meilleure combinaison
-  d'ETF à financer ce mois-ci (parmi toutes les combinaisons possibles),
-  potentiellement plusieurs en même temps si le budget le permet (§3.2 —
-  révisé après 2 cas réels : cible 80/20 avec gros budget qui surallouait
-  tout sur un seul ETF, puis qui fragmentait en plusieurs achats minimums
-  sur le même ETF au lieu d'un seul).
+- **Répartition du budget mensuel** : règle « mi-chemin + tendance » (§3.2),
+  un seul ETF acheté par mois, celui qui a le plus gros manque en valeur de
+  marché.
 - **Authentification Google Sheets** : Google Sign-In / OAuth avec le compte
   Google personnel.
-- **Camembert de l'écran principal** : capital investi (coût d'achat), pas
-  la valeur de marché actuelle. La valorisation de marché est réservée à
-  l'écran Stats (v2 potentielle).
+- **Camembert de l'écran principal** : valeur de marché (c'est sur elle que
+  la règle calcule les manques).
 - **Minimum BoursoBank** : un seul réglage global (pas par ETF).
 - **Google Sheet** : n'existe pas encore, l'appli le crée de zéro au premier
   lancement (onglets `transactions` et `config`, cf. §5).

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -5,8 +7,10 @@ import 'package:intl/intl.dart';
 import '../models/investment_transaction.dart';
 import '../notification_service.dart';
 import '../services/allocation_calculator.dart';
+import '../services/api_failure.dart';
 import '../services/portfolio_repository.dart';
 import '../theme/app_theme.dart';
+import 'rules_sheet.dart';
 import 'settings_screen.dart';
 import 'stats_screen.dart';
 
@@ -97,19 +101,39 @@ class HomeScreen extends StatefulWidget {
 class HomeScreenState extends State<HomeScreen> {
   late final PageController _pageController;
   int _currentPage = 1;
+  StreamSubscription<List<ApiFailure>>? _failuresSub;
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: 1);
+    _failuresSub = widget.repository.failures.listen(_showFailures);
     // So a notification tap can bring the app back to the main page even
     // if the user had swiped over to Stats/Réglages in the meantime.
     NotificationService.instance.onNotificationTappedResetHome = () =>
         _jumpTo(1);
   }
 
+  /// Red banner sliding up from the bottom, one line per value concerned.
+  /// Every API failure in the app goes through here.
+  void _showFailures(List<ApiFailure> failures) {
+    if (!mounted) return;
+    final scheme = Theme.of(context).colorScheme;
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        backgroundColor: scheme.error,
+        duration: Duration(seconds: 4 + 2 * failures.length),
+        showCloseIcon: true,
+        closeIconColor: scheme.onError,
+        content: _FailureLines(failures: failures),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    _failuresSub?.cancel();
     NotificationService.instance.onNotificationTappedResetHome = null;
     _pageController.dispose();
     super.dispose();
@@ -138,12 +162,20 @@ class HomeScreenState extends State<HomeScreen> {
         appBar: AppBar(
           title: Row(
             children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.asset(
-                  'assets/icon/renard.png',
-                  width: 36,
-                  height: 36,
+              // Tap the fox for the allocation rules.
+              Tooltip(
+                message: 'Règles de calcul',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => showRulesSheet(context, repo),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.asset(
+                      'assets/icon/renard.png',
+                      width: 36,
+                      height: 36,
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(width: 10),
@@ -238,17 +270,13 @@ class _HomeBodyState extends State<_HomeBody> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final repo = widget.repository;
     return RefreshIndicator(
-      onRefresh: () async {
-        await repo.syncFromSheets();
-        await repo.refreshPrices();
-      },
+      onRefresh: repo.refreshAll,
       child: ListView(
         padding: EdgeInsets.fromLTRB(16, 16, 16, bottomSafePadding(context)),
         children: [
           if (_notificationIssue)
             _NotificationWarningCard(onOpenSettings: widget.onOpenSettings),
           if (!repo.isSignedIn) _SignInCard(repo: repo),
-          if (repo.lastError != null) _ErrorCard(message: repo.lastError!),
           if (repo.etfs.isNotEmpty) _PieChartCard(repo: repo),
           const SizedBox(height: 16),
           _MonthlyPlanCard(repo: repo),
@@ -276,17 +304,8 @@ class _SignInCard extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: () async {
-                try {
-                  await repo.signIn();
-                } catch (e) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Connexion impossible : $e')),
-                    );
-                  }
-                }
-              },
+              // Failures show up in the shared red banner.
+              onPressed: repo.signIn,
               icon: const Icon(Icons.login),
               label: const Text('Se connecter avec Google'),
             ),
@@ -327,15 +346,54 @@ class _NotificationWarningCard extends StatelessWidget {
   }
 }
 
-class _ErrorCard extends StatelessWidget {
-  final String message;
-  const _ErrorCard({required this.message});
+/// Content of the red error banner: one line per value concerned, then
+/// what it means for the data. Shared by the bottom banner and the
+/// confirmation sheet, so every API error looks the same.
+class _FailureLines extends StatelessWidget {
+  final List<ApiFailure> failures;
+  const _FailureLines({required this.failures});
+
+  static const _footers = {
+    FailureKind.readKeptLastValue: 'Dernières valeurs connues conservées.',
+    FailureKind.notSaved:
+        'Rien n\'a été enregistré (ni dans le Google Sheet, ni sur le téléphone) : réessaie une fois la connexion revenue.',
+    FailureKind.background: 'Sera réessayé à la prochaine ouverture.',
+  };
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      color: Theme.of(context).colorScheme.errorContainer,
-      child: Padding(padding: const EdgeInsets.all(16), child: Text(message)),
+    final textStyle = TextStyle(color: Theme.of(context).colorScheme.onError);
+    final kinds = failures.map((f) => f.kind).toSet();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final f in failures)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: f.value,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  TextSpan(text: ' : ${f.reason}'),
+                ],
+              ),
+              style: textStyle,
+            ),
+          ),
+        for (final kind in FailureKind.values)
+          if (kinds.contains(kind))
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                _footers[kind]!,
+                style: textStyle.copyWith(fontSize: 12),
+              ),
+            ),
+      ],
     );
   }
 }
@@ -346,8 +404,9 @@ class _PieChartCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final holdings = repo.holdings.where((h) => h.investedEur > 0).toList();
-    final total = repo.totalInvested;
+    final holdings = repo.holdings.where((h) => h.sharesHeld > 0).toList();
+    final total = repo.totalMarketValue;
+    double valueOf(EtfHolding h) => h.marketValue ?? h.investedEur;
 
     if (holdings.isEmpty || total <= 0) {
       return const Card(
@@ -364,8 +423,12 @@ class _PieChartCard extends StatelessWidget {
         child: Column(
           children: [
             Text(
-              'Capital investi : ${_eur.format(total)}',
+              'Valeur du portefeuille : ${_eur.format(total)}',
               style: Theme.of(context).textTheme.titleMedium,
+            ),
+            Text(
+              'Capital investi : ${_eur.format(repo.totalInvested)}',
+              style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
             SizedBox(
@@ -377,10 +440,10 @@ class _PieChartCard extends StatelessWidget {
                   sections: [
                     for (var i = 0; i < holdings.length; i++)
                       PieChartSectionData(
-                        value: holdings[i].investedEur,
+                        value: valueOf(holdings[i]),
                         color: _palette[i % _palette.length],
                         title:
-                            '${(holdings[i].investedEur / total * 100).toStringAsFixed(0)}%',
+                            '${(valueOf(holdings[i]) / total * 100).toStringAsFixed(0)}%',
                         radius: 70,
                         titleStyle: TextStyle(
                           fontWeight: FontWeight.w700,
@@ -409,12 +472,7 @@ class _PieChartCard extends StatelessWidget {
                     ),
                     const SizedBox(width: 8),
                     Expanded(child: Text(holdings[i].etf.name)),
-                    Text(_eur.format(holdings[i].investedEur)),
-                    const SizedBox(width: 8),
-                    Text(
-                      'cible ${holdings[i].etf.targetPct.toStringAsFixed(0)}%',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
+                    Text(_eur.format(valueOf(holdings[i]))),
                   ],
                 ),
               ),
@@ -492,6 +550,72 @@ class _PurchaseSection extends StatelessWidget {
   }
 }
 
+/// "Done for this month" state: a forest-green check, then one centered
+/// baseline per purchase (amount + ETF first, details below, muted).
+class _MonthDoneCard extends StatelessWidget {
+  final PortfolioRepository repo;
+  final List<InvestmentTransaction> transactions;
+  const _MonthDoneCard({required this.repo, required this.transactions});
+
+  String _etfName(String isin) {
+    for (final e in repo.etfs) {
+      if (e.isin == isin && e.name.isNotEmpty) return e.name;
+    }
+    return isin;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final muted = AppColors.ink.withValues(alpha: 0.6);
+    final shares = NumberFormat.decimalPattern('fr_FR');
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+        child: Column(
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: AppColors.forest.withValues(alpha: 0.12),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.check_rounded,
+                color: AppColors.forest,
+                size: 34,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'C\'est fait pour ce mois-ci',
+              textAlign: TextAlign.center,
+              style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            for (final t in transactions) ...[
+              const SizedBox(height: 12),
+              Text(
+                '${_eur.format(t.netAmountEur)} sur ${_etfName(t.isin)}',
+                textAlign: TextAlign.center,
+                style: text.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                'le ${_dateFmt.format(t.date)} · '
+                '${shares.format(t.shares)} action${t.shares > 1 ? 's' : ''} · '
+                'dont ${_eur.format(t.commissionEur)} de commission',
+                textAlign: TextAlign.center,
+                style: text.bodySmall?.copyWith(color: muted),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _MonthlyPlanCard extends StatelessWidget {
   final PortfolioRepository repo;
   const _MonthlyPlanCard({required this.repo});
@@ -517,29 +641,7 @@ class _MonthlyPlanCard extends StatelessWidget {
     // whatever was actually validated (edited amount included) counts,
     // regardless of whether it exactly matches the plan computed below.
     if (txThisMonth.isNotEmpty) {
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Ce mois-ci ✅',
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 8),
-              for (final t in txThisMonth)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(
-                    'Investi le ${_dateFmt.format(t.date)} : ${_eur.format(t.netAmountEur)} '
-                    '(dont ${_eur.format(t.commissionEur)} de commission) sur ${t.isin}',
-                  ),
-                ),
-            ],
-          ),
-        ),
-      );
+      return _MonthDoneCard(repo: repo, transactions: txThisMonth);
     }
 
     MonthlyPlan plan;
@@ -564,8 +666,7 @@ class _MonthlyPlanCard extends StatelessWidget {
             repo.budgetLeftThisMonth < repo.minOrderAmount
                 ? 'Budget mensuel (${_eur.format(repo.monthlyBudget)}) inférieur au minimum '
                       'd\'ordre (${_eur.format(repo.minOrderAmount)}) : augmente-le dans les réglages.'
-                : 'Portefeuille déjà à l\'équilibre par rapport à ta répartition cible — '
-                      'rien à investir de plus ce mois-ci.',
+                : 'Rien à acheter ce mois-ci.',
           ),
         ),
       );
@@ -600,7 +701,7 @@ class _MonthlyPlanCard extends StatelessWidget {
                 padding: const EdgeInsets.only(top: 12),
                 child: Text(
                   '${_eur.format(plan.unallocatedEur)} restent non alloués ce mois-ci '
-                  '(insuffisant pour un ordre supplémentaire).',
+                  '(arrondi en actions entières).',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
@@ -626,28 +727,24 @@ class _MonthlyPlanCard extends StatelessWidget {
     PortfolioRepository repo,
     List<PlannedPurchase> purchases,
   ) async {
-    final transactions =
-        await showModalBottomSheet<List<InvestmentTransaction>>(
-          context: context,
-          isScrollControlled: true,
-          // Defaults to false, which — per its own doc comment — actively
-          // strips top padding via MediaQuery.removePadding so a SafeArea
-          // *inside* the sheet has no effect at the top edge. That's exactly
-          // why wrapping the content in our own SafeArea didn't stop the
-          // title from sitting under the status bar with several ETFs (sheet
-          // tall enough to reach the top): the framework needs to be told to
-          // keep the sheet itself clear of the top/left/right system
-          // intrusions, not just padded internally.
-          useSafeArea: true,
-          builder: (context) => _ConfirmTransactionsSheet(
-            purchases: purchases,
-            commissionRatePct: repo.commissionRatePct,
-          ),
-        );
-    if (transactions == null) return;
-    for (final transaction in transactions) {
-      await repo.addTransaction(transaction);
-    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      // Defaults to false, which — per its own doc comment — actively
+      // strips top padding via MediaQuery.removePadding so a SafeArea
+      // *inside* the sheet has no effect at the top edge. That's exactly
+      // why wrapping the content in our own SafeArea didn't stop the
+      // title from sitting under the status bar with several ETFs (sheet
+      // tall enough to reach the top): the framework needs to be told to
+      // keep the sheet itself clear of the top/left/right system
+      // intrusions, not just padded internally.
+      useSafeArea: true,
+      builder: (context) => _ConfirmTransactionsSheet(
+        purchases: purchases,
+        commissionRatePct: repo.commissionRatePct,
+        onSave: repo.addTransactions,
+      ),
+    );
   }
 }
 
@@ -663,9 +760,14 @@ class _ConfirmTransactionsSheet extends StatefulWidget {
   final List<PlannedPurchase> purchases;
   final double commissionRatePct;
 
+  /// Saves to the Google Sheet, then the phone; returns the failure if
+  /// Google didn't confirm (nothing saved then).
+  final Future<ApiFailure?> Function(List<InvestmentTransaction>) onSave;
+
   const _ConfirmTransactionsSheet({
     required this.purchases,
     required this.commissionRatePct,
+    required this.onSave,
   });
 
   @override
@@ -675,6 +777,28 @@ class _ConfirmTransactionsSheet extends StatefulWidget {
 
 class _ConfirmTransactionsSheetState extends State<_ConfirmTransactionsSheet> {
   late final List<PlannedPurchase> purchases = widget.purchases;
+  bool _saving = false;
+  ApiFailure? _failure;
+
+  /// The sheet only closes once Google has confirmed the write; on failure
+  /// it stays open with every field as typed, so retrying is one tap.
+  Future<void> _save() async {
+    setState(() {
+      _saving = true;
+      _failure = null;
+    });
+    final failure = await widget.onSave(_transactions());
+    if (!mounted) return;
+    if (failure == null) {
+      Navigator.of(context).pop();
+    } else {
+      setState(() {
+        _saving = false;
+        _failure = failure;
+      });
+    }
+  }
+
   late final amountControllers = [
     for (final p in purchases)
       TextEditingController(text: p.amountEur.toStringAsFixed(2)),
@@ -795,100 +919,130 @@ class _ConfirmTransactionsSheetState extends State<_ConfirmTransactionsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.only(
-        left: 16,
-        right: 16,
-        top: 16,
-        // Clears the opaque bar pinned over Android's nav bar area (see
-        // the MaterialApp builder in main.dart), same as the +16 used on
-        // every other edge here — not bottomSafePadding's extra +24,
-        // which is tuned for the tail end of a scrolling list (blank
-        // space is unremarkable there) and reads as an oversized gap
-        // right under a single prominent button.
-        bottom:
-            MediaQuery.of(context).viewInsets.bottom +
-            MediaQuery.of(context).padding.bottom +
-            16,
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              purchases.length > 1
-                  ? 'Confirmer les transactions'
-                  : 'Confirmer la transaction',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text('Date : ${_dateFmt.format(date)}'),
-              trailing: const Icon(Icons.edit_calendar),
-              onTap: () async {
-                final picked = await showDatePicker(
-                  context: context,
-                  initialDate: date,
-                  firstDate: DateTime(2000),
-                  lastDate: DateTime.now(),
-                );
-                if (picked != null) setState(() => date = picked);
-              },
-            ),
-            for (var i = 0; i < purchases.length; i++) ...[
-              const Divider(height: 24),
+    return PopScope(
+      // Not while Google is being asked: closing mid-save would leave a
+      // failure with nowhere to show.
+      canPop: !_saving,
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 16,
+          top: 16,
+          // Clears the opaque bar pinned over Android's nav bar area (see
+          // the MaterialApp builder in main.dart), same as the +16 used on
+          // every other edge here — not bottomSafePadding's extra +24,
+          // which is tuned for the tail end of a scrolling list (blank
+          // space is unremarkable there) and reads as an oversized gap
+          // right under a single prominent button.
+          bottom:
+              MediaQuery.of(context).viewInsets.bottom +
+              MediaQuery.of(context).padding.bottom +
+              16,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
               Text(
-                purchases[i].etf.name,
-                style: Theme.of(context).textTheme.titleSmall,
+                purchases.length > 1
+                    ? 'Confirmer les transactions'
+                    : 'Confirmer la transaction',
+                style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 8),
-              TextField(
-                controller: amountControllers[i],
-                focusNode: amountFocusNodes[i],
-                decoration: const InputDecoration(labelText: 'Montant (€)'),
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('Date : ${_dateFmt.format(date)}'),
+                trailing: const Icon(Icons.edit_calendar),
+                onTap: () async {
+                  final picked = await showDatePicker(
+                    context: context,
+                    initialDate: date,
+                    firstDate: DateTime(2000),
+                    lastDate: DateTime.now(),
+                  );
+                  if (picked != null) setState(() => date = picked);
+                },
               ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: sharesControllers[i],
-                focusNode: sharesFocusNodes[i],
-                decoration: const InputDecoration(
-                  labelText: "Nombre d'actions",
+              for (var i = 0; i < purchases.length; i++) ...[
+                const Divider(height: 24),
+                Text(
+                  purchases[i].etf.name,
+                  style: Theme.of(context).textTheme.titleSmall,
                 ),
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
+                const SizedBox(height: 8),
+                TextField(
+                  controller: amountControllers[i],
+                  focusNode: amountFocusNodes[i],
+                  decoration: const InputDecoration(labelText: 'Montant (€)'),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: priceControllers[i],
-                focusNode: priceFocusNodes[i],
-                decoration: const InputDecoration(
-                  labelText: 'Prix unitaire (€)',
+                const SizedBox(height: 8),
+                TextField(
+                  controller: sharesControllers[i],
+                  focusNode: sharesFocusNodes[i],
+                  decoration: const InputDecoration(
+                    labelText: "Nombre d'actions",
+                  ),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                 ),
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
+                const SizedBox(height: 8),
+                TextField(
+                  controller: priceControllers[i],
+                  focusNode: priceFocusNodes[i],
+                  decoration: const InputDecoration(
+                    labelText: 'Prix unitaire (€)',
+                  ),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: commissionControllers[i],
-                decoration: const InputDecoration(labelText: 'Commission (€)'),
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
+                const SizedBox(height: 8),
+                TextField(
+                  controller: commissionControllers[i],
+                  decoration: const InputDecoration(
+                    labelText: 'Commission (€)',
+                  ),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              if (_failure != null)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.error,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: _FailureLines(failures: [_failure!]),
+                ),
+              FilledButton.icon(
+                onPressed: _saving ? null : _save,
+                icon: _saving
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Icon(_failure == null ? Icons.check : Icons.refresh),
+                label: Text(
+                  _saving
+                      ? 'Enregistrement dans Google Sheets…'
+                      : _failure == null
+                      ? 'Enregistrer'
+                      : 'Réessayer',
                 ),
               ),
             ],
-            const SizedBox(height: 16),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(_transactions()),
-              child: const Text('Enregistrer'),
-            ),
-          ],
+          ),
         ),
       ),
     );

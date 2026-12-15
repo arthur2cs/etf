@@ -13,6 +13,11 @@ class AppColors {
   static const surface = Color(0xFFFFFFFF);
   static const blush = Color(0xFFF59182);
 
+  /// Forest green for "done" states — a deep, slightly warm green that
+  /// sits well next to the orange without shouting like a stock success
+  /// green.
+  static const forest = Color(0xFF2F6B45);
+
   /// Categorical chart palette (pie/line series identity), validated with
   /// the dataviz skill's checker for the adjacent-pairs standard — lightness
   /// band, chroma floor, CVD separation (ΔE 22+) and normal-vision
